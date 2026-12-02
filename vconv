@@ -1,0 +1,665 @@
+#!/usr/bin/env bash
+# vconv — конвертация видео (webm/mkv/mov/avi/...) в MP4 с диагностикой типовых проблем.
+# Зависимости: ffmpeg, ffprobe, jq, awk.
+# Совместим с bash 3.2 (штатный на macOS).
+
+set -uo pipefail
+
+VERSION="1.0.0"
+
+# ---------- оформление ----------
+if [ -t 1 ]; then IS_TTY=1; else IS_TTY=0; fi
+
+if [ "$IS_TTY" = "1" ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RESET=$'\033[0m'; C_DIM=$'\033[2m'; C_BOLD=$'\033[1m'
+    C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_BLU=$'\033[34m'; C_CYN=$'\033[36m'
+else
+    C_RESET=""; C_DIM=""; C_BOLD=""; C_RED=""; C_GRN=""; C_YEL=""; C_BLU=""; C_CYN=""
+fi
+
+say()  { printf '%s\n' "$*"; }
+info() { printf '%s\n' "  ${C_DIM}$*${C_RESET}"; }
+ok()   { printf '%s\n' "  ${C_GRN}✓${C_RESET} $*"; }
+warn() { printf '%s\n' "  ${C_YEL}!${C_RESET} $*"; }
+err()  { printf '%s\n' "  ${C_RED}✗${C_RESET} $*" >&2; }
+fix()  { printf '%s\n' "  ${C_CYN}→${C_RESET} $*"; }
+
+die() { err "$*"; exit 1; }
+
+# ---------- справка ----------
+usage() {
+    cat <<EOF
+${C_BOLD}vconv${C_RESET} v$VERSION — конвертация видео в MP4 с автофиксом типовых проблем
+
+${C_BOLD}ИСПОЛЬЗОВАНИЕ${C_RESET}
+    vconv [опции] <файл...>
+
+${C_BOLD}ОПЦИИ${C_RESET}
+    -o, --output PATH    выходной файл (только для одного входного)
+    -q, --quality        libx264 (медленно, меньше размер, лучше качество)
+                         по умолчанию — VideoToolbox (аппаратно, быстро)
+        --crf N          CRF для --quality (0-51, по умолчанию 20; меньше = лучше)
+    -b, --bitrate RATE   битрейт видео для VideoToolbox (напр. 6M); по умолчанию
+                         подбирается по разрешению и частоте кадров
+        --hevc           H.265 вместо H.264 (меньше размер, хуже совместимость)
+    -s, --scale HEIGHT   ужать до высоты (напр. 1080, 720); ширина по пропорции
+    -a, --audio-bitrate  битрейт аудио (по умолчанию 192k стерео / 128k моно)
+    -f, --force          перезаписать существующий выходной файл
+    -n, --dry-run        показать план и команду, ничего не конвертировать
+    -v, --verbose        показывать полный лог ffmpeg при ошибке
+    -h, --help           эта справка
+
+${C_BOLD}ЧТО ЧИНИТ АВТОМАТИЧЕСКИ${C_RESET}
+    • битый заголовок без длительности (запись через MediaRecorder) — перепаковка
+    • переменный фреймрейт (VFR) — приведение к постоянному, иначе плывёт звук
+    • 10-битное видео (VP9 с YouTube) — даунконверт, H.264 не умеет 10 бит
+    • альфа-канал — заливка чёрным, MP4 не умеет прозрачность
+    • отсутствие аудиодорожки — не пытается кодировать тишину
+    • поворот из метаданных телефона — применяется к картинке
+    • faststart — файл начинает играть до полной загрузки
+
+${C_BOLD}ПРИМЕРЫ${C_RESET}
+    vconv запись.webm                  быстро, аппаратно
+    vconv запись.webm -q               медленно, максимальное качество
+    vconv *.webm                       пакетно
+    vconv видео.webm -s 720 -o out.mp4 ужать до 720p
+    vconv видео.webm -n                посмотреть план без конвертации
+EOF
+}
+
+# ---------- утилиты ----------
+
+# секунды -> [ЧЧ:]ММ:СС
+fmt_time() {
+    awk -v t="${1:-0}" 'BEGIN{
+        if (t < 0 || t == "" || t != t) t = 0
+        h = int(t/3600); m = int((t%3600)/60); s = int(t%60)
+        if (h > 0) printf "%d:%02d:%02d", h, m, s
+        else printf "%d:%02d", m, s
+    }'
+}
+
+# биты/с -> "1.4 Mbps"
+fmt_bitrate() {
+    awk -v b="${1:-0}" 'BEGIN{
+        if (b >= 1000000) printf "%.1f Mbps", b/1000000
+        else if (b >= 1000) printf "%.0f kbps", b/1000
+        else printf "%d bps", b
+    }'
+}
+
+# байты -> человекочитаемо
+fmt_size() {
+    awk -v b="${1:-0}" 'BEGIN{
+        split("B KB MB GB TB", u, " ")
+        i = 1
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i]
+    }'
+}
+
+# ffprobe отдаёт "N/A", "unknown", null там, где ждёшь число, — приводим к 0
+num() {
+    awk -v v="${1:-0}" 'BEGIN{
+        if (v == "" || v + 0 != v) { print 0; exit }
+        printf "%.6f", v + 0
+    }'
+}
+
+# сравнение чисел с плавающей точкой: fcmp A OP B
+fcmp() { awk -v a="$1" -v b="$3" -v op="$2" 'BEGIN{
+    if (op == ">")  exit !(a > b)
+    if (op == "<")  exit !(a < b)
+    if (op == ">=") exit !(a >= b)
+    exit 1
+}'; }
+
+# "30000/1001" -> 29.97
+parse_rate() {
+    awk -v r="${1:-0/0}" 'BEGIN{
+        n = split(r, p, "/")
+        if (n != 2 || p[2] + 0 == 0) { print 0; exit }
+        printf "%.4f", p[1] / p[2]
+    }'
+}
+
+# Статистика по временным меткам кадров: "avg_fps jitter median_fps".
+# Нужна, когда метаданным верить нельзя: MediaRecorder пишет r_frame_rate=1000/1
+# (это таймбейс контейнера, а не частота кадров) и avg_frame_rate=0/0.
+#   jitter     — коэффициент вариации интервалов: ~0 у CFR, заметно больше у VFR
+#   median_fps — медианный мгновенный fps; по нему выбираем целевой CFR, т.к.
+#                средний занижен паузами статики (в записи экрана их много)
+measure_stats() {
+    local f="$1" win="${2:-120}"
+    # csv=p=0 оставляет висящую запятую ("0.035000,") — чистим, иначе значение не число
+    ffprobe -v error -select_streams v:0 -read_intervals "%+${win}" \
+            -show_entries packet=pts_time -of csv=p=0 "$f" 2>/dev/null | \
+    tr -d ',' | \
+    awk '$1 != "" && $1 + 0 == $1 { if (n > 0) { d = $1 - prev; if (d > 0) print d } prev = $1; n++ }' | \
+    sort -n | \
+    awk '
+        { v[NR] = $1; sum += $1 }
+        END {
+            if (NR < 5 || sum <= 0) { print "0 0 0"; exit }
+            mean = sum / NR
+            med  = v[int(NR * 0.5) + 0]
+            if (mean <= 0 || med <= 0) { print "0 0 0"; exit }
+            for (i = 1; i <= NR; i++) { dv = v[i] - mean; sq += dv * dv }
+            printf "%.4f %.3f %.4f", 1 / mean, sqrt(sq / NR) / mean, 1 / med
+        }'
+}
+
+# точный средний fps по всему файлу: пакетов / длительность (демукс без декодирования, быстро)
+count_avg_fps() {
+    local f="$1" dur="$2"
+    local pkts
+    pkts=$(ffprobe -v error -select_streams v:0 -count_packets \
+                   -show_entries stream=nb_read_packets -of csv=p=0 "$f" 2>/dev/null | tr -d ',')
+    awk -v p="$pkts" -v d="$dur" 'BEGIN{
+        if (p + 0 != p || p <= 0 || d <= 0) { print 0; exit }
+        printf "%.4f", p / d
+    }'
+}
+
+# ближайший стандартный fps не ниже заданного — целевой для приведения VFR к CFR
+snap_fps() {
+    awk -v f="${1:-0}" 'BEGIN{
+        n = split("15 24 25 30 50 60", s, " ")
+        for (i = 1; i <= n; i++) if (s[i] >= f - 0.05) { print s[i]; exit }
+        print 60
+    }'
+}
+
+cleanup() {
+    [ -n "${TMPDIR_RUN:-}" ] && [ -d "${TMPDIR_RUN:-}" ] && rm -rf "$TMPDIR_RUN"
+    [ -t 1 ] && printf '\033[?25h'   # вернуть курсор
+}
+trap cleanup EXIT
+trap 'echo; err "Прервано"; exit 130' INT TERM
+
+# ---------- разбор аргументов ----------
+OUTPUT=""; QUALITY=0; CRF=20; BITRATE=""; USE_HEVC=0
+SCALE=""; ABITRATE=""; FORCE=0; DRYRUN=0; VERBOSE=0
+INPUTS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|--output)        OUTPUT="${2:-}"; shift 2 ;;
+        -q|--quality)       QUALITY=1; shift ;;
+        --crf)              CRF="${2:-}"; shift 2 ;;
+        -b|--bitrate)       BITRATE="${2:-}"; shift 2 ;;
+        --hevc)             USE_HEVC=1; shift ;;
+        -s|--scale)         SCALE="${2:-}"; shift 2 ;;
+        -a|--audio-bitrate) ABITRATE="${2:-}"; shift 2 ;;
+        -f|--force)         FORCE=1; shift ;;
+        -n|--dry-run)       DRYRUN=1; shift ;;
+        -v|--verbose)       VERBOSE=1; shift ;;
+        -h|--help)          usage; exit 0 ;;
+        --version)          say "vconv $VERSION"; exit 0 ;;
+        -*)                 die "Неизвестная опция: $1  (vconv --help)" ;;
+        *)                  INPUTS+=("$1"); shift ;;
+    esac
+done
+
+[ ${#INPUTS[@]} -eq 0 ] && { usage; exit 1; }
+[ -n "$OUTPUT" ] && [ ${#INPUTS[@]} -gt 1 ] && die "--output нельзя с несколькими файлами"
+
+for bin in ffmpeg ffprobe jq awk; do
+    command -v "$bin" >/dev/null 2>&1 || die "Не найден $bin. Установи: brew install ffmpeg jq"
+done
+
+case "$CRF" in ''|*[!0-9]*) die "--crf должен быть числом 0-51" ;; esac
+[ "$CRF" -gt 51 ] && die "--crf должен быть 0-51"
+if [ -n "$SCALE" ]; then
+    case "$SCALE" in ''|*[!0-9]*) die "--scale должен быть числом (напр. 720)" ;; esac
+fi
+
+TMPDIR_RUN="$(mktemp -d "${TMPDIR:-/tmp}/vconv.XXXXXX")" || die "Не удалось создать временную папку"
+
+# ---------- прогресс-бар ----------
+draw_progress() {
+    [ "$IS_TTY" = "1" ] || return 0   # без терминала бар не рисуем — только мусорил бы в лог
+
+    local cur="$1" total="$2" speed="$3" width=28
+    local pct filled bar eta_s line
+
+    if fcmp "$total" ">" 0; then
+        pct=$(awk -v c="$cur" -v t="$total" 'BEGIN{p=c/t*100; if(p>100)p=100; if(p<0)p=0; printf "%.0f", p}')
+    else
+        pct=0
+    fi
+
+    filled=$(awk -v p="$pct" -v w="$width" 'BEGIN{printf "%d", p/100*w}')
+    bar=""
+    local i=0
+    while [ "$i" -lt "$width" ]; do
+        if [ "$i" -lt "$filled" ]; then bar="${bar}█"; else bar="${bar}░"; fi
+        i=$((i + 1))
+    done
+
+    line=$(printf '  %s%s%s %3s%%  %s / %s' \
+        "$C_BLU" "$bar" "$C_RESET" "$pct" "$(fmt_time "$cur")" "$(fmt_time "$total")")
+
+    if [ -n "$speed" ] && fcmp "$speed" ">" 0; then
+        eta_s=$(awk -v t="$total" -v c="$cur" -v s="$speed" 'BEGIN{e=(t-c)/s; if(e<0)e=0; printf "%.0f", e}')
+        line="${line}  ${C_DIM}${speed}x  осталось $(fmt_time "$eta_s")${C_RESET}"
+    fi
+
+    printf '\r\033[K%s' "$line"
+}
+
+# запускает ffmpeg, рисует прогресс; $1 = total_seconds, дальше — аргументы ffmpeg
+run_ffmpeg() {
+    local total="$1"; shift
+    local errlog="$TMPDIR_RUN/ffmpeg.err"
+    local rc=0
+
+    [ "$IS_TTY" = "1" ] && printf '\033[?25l'   # спрятать курсор
+
+    # ffmpeg пишет прогресс в stdout парами key=value, блок закрывается progress=...
+    {
+        ffmpeg -nostdin -hide_banner -loglevel error -nostats \
+               -progress pipe:1 "$@" 2>"$errlog"
+        printf '__RC__=%s\n' "$?"
+    } | {
+        local cur=0 speed="" key val
+        while IFS='=' read -r key val; do
+            case "$key" in
+                out_time_us)
+                    case "$val" in
+                        ''|*[!0-9]*) ;;
+                        *) cur=$(awk -v u="$val" 'BEGIN{printf "%.2f", u/1000000}') ;;
+                    esac
+                    ;;
+                speed)  speed="${val%x}" ;;
+                progress)
+                    [ "$val" = "continue" ] && draw_progress "$cur" "$total" "$speed"
+                    ;;
+                __RC__) rc="$val" ;;
+            esac
+        done
+        [ "$rc" = "0" ] && draw_progress "$total" "$total" "$speed"
+        exit "$rc"
+    }
+    rc=$?
+
+    if [ "$IS_TTY" = "1" ]; then
+        printf '\033[?25h'
+        printf '\n'
+    fi
+
+    if [ "$rc" != "0" ]; then
+        err "ffmpeg завершился с ошибкой (код $rc)"
+        if [ -s "$errlog" ]; then
+            if [ "$VERBOSE" = "1" ]; then
+                sed 's/^/    /' "$errlog" >&2
+            else
+                tail -3 "$errlog" | sed 's/^/    /' >&2
+                info "полный лог: vconv -v ..."
+            fi
+        fi
+    fi
+    return "$rc"
+}
+
+# ---------- основная обработка одного файла ----------
+convert_one() {
+    local in="$1" idx="$2" total_files="$3"
+    local out
+
+    [ -f "$in" ] || { err "Файл не найден: $in"; return 1; }
+    [ -r "$in" ] || { err "Нет доступа на чтение: $in"; return 1; }
+
+    if [ -n "$OUTPUT" ]; then
+        out="$OUTPUT"
+    else
+        out="${in%.*}.mp4"
+        [ "$out" = "$in" ] && out="${in%.*}.converted.mp4"
+    fi
+
+    say ""
+    if [ "$total_files" -gt 1 ]; then
+        say "${C_BOLD}[$idx/$total_files] $(basename "$in")${C_RESET}"
+    else
+        say "${C_BOLD}$(basename "$in")${C_RESET}"
+    fi
+
+    if [ -e "$out" ] && [ "$FORCE" != "1" ] && [ "$DRYRUN" != "1" ]; then
+        err "Уже существует: $out  (перезаписать: -f)"
+        return 1
+    fi
+
+    # ---- 1. probe ----
+    local probe
+    probe=$(ffprobe -v error -print_format json -show_format -show_streams "$in" 2>"$TMPDIR_RUN/probe.err")
+    if [ -z "$probe" ]; then
+        err "Не удалось прочитать файл — возможно, он повреждён или это не видео"
+        [ -s "$TMPDIR_RUN/probe.err" ] && tail -2 "$TMPDIR_RUN/probe.err" | sed 's/^/    /' >&2
+        return 1
+    fi
+
+    local v_stream a_stream
+    v_stream=$(printf '%s' "$probe" | jq -c 'first(.streams[] | select(.codec_type=="video" and (.disposition.attached_pic // 0) == 0)) // empty')
+    a_stream=$(printf '%s' "$probe" | jq -c 'first(.streams[] | select(.codec_type=="audio")) // empty')
+
+    [ -z "$v_stream" ] && { err "В файле нет видеодорожки"; return 1; }
+
+    local v_codec width height pix_fmt r_rate avg_rate color_trc rotation
+    v_codec=$(printf '%s' "$v_stream" | jq -r '.codec_name // "?"')
+    width=$(printf  '%s' "$v_stream" | jq -r '.width  // 0')
+    height=$(printf '%s' "$v_stream" | jq -r '.height // 0')
+    pix_fmt=$(printf '%s' "$v_stream" | jq -r '.pix_fmt // ""')
+    r_rate=$(printf   '%s' "$v_stream" | jq -r '.r_frame_rate   // "0/0"')
+    avg_rate=$(printf '%s' "$v_stream" | jq -r '.avg_frame_rate // "0/0"')
+    color_trc=$(printf '%s' "$v_stream" | jq -r '.color_transfer // ""')
+    rotation=$(printf '%s' "$v_stream" | jq -r '[.side_data_list[]? | select(.rotation != null) | .rotation] | first // 0')
+
+    local a_codec="" a_channels=0
+    if [ -n "$a_stream" ]; then
+        a_codec=$(printf '%s' "$a_stream" | jq -r '.codec_name // "?"')
+        a_channels=$(printf '%s' "$a_stream" | jq -r '.channels // 2')
+    fi
+
+    local duration in_size
+    duration=$(num "$(printf '%s' "$probe" | jq -r '.format.duration // "0"')")
+    in_size=$(num "$(printf '%s' "$probe" | jq -r '.format.size // "0"')")
+
+    # ---- определение реального fps ----
+    # Порядок доверия: avg_frame_rate → замер по меткам → r_frame_rate → 30.
+    # r_frame_rate у записей из браузера равен 1000/1 (таймбейс, не fps) — если
+    # принять его за чистую монету, ffmpeg начнёт кодировать в 1000 кадров/с.
+    local fps=0 jitter=0 inst_median=0 fps_note=""
+    local avg_fps r_fps stats
+    avg_fps=$(parse_rate "$avg_rate")
+    r_fps=$(parse_rate "$r_rate")
+
+    stats=$(measure_stats "$in")
+    jitter=$(printf      '%s' "$stats" | awk '{print $2 + 0}')
+    inst_median=$(printf '%s' "$stats" | awk '{print $3 + 0}')
+
+    if fcmp "$avg_fps" ">" 0 && fcmp "$avg_fps" "<" 121; then
+        fps="$avg_fps"
+    else
+        local exact=0 sampled
+        fcmp "$duration" ">" 0 && exact=$(count_avg_fps "$in" "$duration")
+        sampled=$(printf '%s' "$stats" | awk '{print $1 + 0}')
+
+        if fcmp "$exact" ">" 0 && fcmp "$exact" "<" 121; then
+            fps="$exact"; fps_note="измерен"
+        elif fcmp "$sampled" ">" 0 && fcmp "$sampled" "<" 121; then
+            fps="$sampled"; fps_note="измерен"
+        elif fcmp "$r_fps" ">" 0 && fcmp "$r_fps" "<" 121; then
+            fps="$r_fps"
+        else
+            fps=30; fps_note="не определён, взято 30"
+        fi
+    fi
+
+    # ---- 2. диагностика ----
+    local fps_label
+    fps_label="$(awk -v f="$fps" 'BEGIN{printf "%.4g", f}') fps"
+    [ -n "$fps_note" ] && fps_label="$fps_label ($fps_note)"
+    say "  ${C_DIM}источник:${C_RESET} ${v_codec} ${width}x${height} @ ${fps_label}"
+    if [ -n "$a_codec" ]; then
+        say "  ${C_DIM}         ${C_RESET} звук ${a_codec}, $(printf '%s' "$a_channels") кан. · $(fmt_size "$in_size")"
+    else
+        say "  ${C_DIM}         ${C_RESET} без звука · $(fmt_size "$in_size")"
+    fi
+
+    local need_remux=0 is_10bit=0 has_alpha=0 is_hdr=0 need_cfr=0
+    local src="$in"
+
+    # битый заголовок: нет длительности
+    if ! fcmp "$duration" ">" 0; then
+        need_remux=1
+        warn "нет длительности в заголовке (типично для записи через MediaRecorder)"
+    fi
+
+    # VFR: либо интервалы между кадрами гуляют (замер), либо fps вообще не заявлен
+    if fcmp "$jitter" ">" 0.15; then
+        need_cfr=1
+        warn "переменный фреймрейт — в MP4 от него разъезжается звук"
+    elif ! fcmp "$avg_fps" ">" 0; then
+        need_cfr=1
+        warn "фреймрейт не заявлен в файле (типично для записи из браузера)"
+    fi
+
+    case "$pix_fmt" in
+        *10le|*10be|*p010*|*10) is_10bit=1 ;;
+    esac
+    case "$pix_fmt" in
+        yuva*|*a420*|rgba*|bgra*|argb*|abgr*) has_alpha=1 ;;
+    esac
+    case "$color_trc" in
+        smpte2084|arib-std-b67) is_hdr=1 ;;
+    esac
+
+    [ "$is_10bit" = "1" ] && [ "$USE_HEVC" != "1" ] && warn "10-битное видео — H.264 умеет только 8 бит"
+    [ "$has_alpha" = "1" ] && warn "есть альфа-канал — MP4 не умеет прозрачность"
+    if [ "$is_hdr" = "1" ]; then
+        warn "${C_YEL}HDR ($color_trc)${C_RESET} — корректный тонмаппинг недоступен (в ffmpeg нет zscale/libzimg)"
+        info "цвета получатся тусклыми; для сохранения HDR попробуй --hevc"
+    fi
+    if [ "$rotation" != "0" ] && [ "$rotation" != "null" ]; then
+        info "поворот ${rotation}° из метаданных — будет применён к картинке"
+    fi
+
+    # ---- 3. перепаковка, если заголовок битый ----
+    if [ "$need_remux" = "1" ] && [ "$DRYRUN" != "1" ]; then
+        fix "перепаковываю, чтобы восстановить длительность..."
+        local remuxed="$TMPDIR_RUN/remuxed.${in##*.}"
+        if ffmpeg -nostdin -hide_banner -loglevel error -y \
+                  -fflags +genpts -i "$in" -c copy "$remuxed" 2>"$TMPDIR_RUN/remux.err"; then
+            local new_dur
+            new_dur=$(num "$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$remuxed" 2>/dev/null)")
+            if fcmp "$new_dur" ">" 0; then
+                duration="$new_dur"
+                src="$remuxed"
+                ok "длительность восстановлена: $(fmt_time "$duration")"
+            else
+                warn "восстановить не вышло — прогресс будет без процентов"
+            fi
+        else
+            warn "перепаковка не удалась, конвертирую как есть"
+        fi
+    fi
+
+    # ---- 4. битрейт источника ----
+    # Считаем ПОСЛЕ перепаковки: у битого файла нет длительности, а без неё битрейт не вывести.
+    # Нужен, чтобы не раздуть файл: авто-битрейт по разрешению может оказаться в разы
+    # выше исходного, и «конвертация» превратит 200 МБ в гигабайт.
+    local a_bps=0 src_vbps=0
+    if [ -n "$a_stream" ]; then
+        a_bps=$(num "$(printf '%s' "$a_stream" | jq -r '.bit_rate // "0"')")
+        fcmp "$a_bps" ">" 0 || a_bps=$(awk -v c="$a_channels" 'BEGIN{printf "%d", (c <= 1 ? 64000 : 128000)}')
+    fi
+
+    src_vbps=$(num "$(printf '%s' "$v_stream" | jq -r '.bit_rate // "0"')")
+
+    if ! fcmp "$src_vbps" ">" 0; then
+        # в webm битрейт потока обычно не проставлен — выводим из общего или из размера файла
+        local total_bps
+        total_bps=$(num "$(printf '%s' "$probe" | jq -r '.format.bit_rate // "0"')")
+        if ! fcmp "$total_bps" ">" 0 && fcmp "$duration" ">" 0; then
+            total_bps=$(awk -v s="$in_size" -v d="$duration" 'BEGIN{printf "%d", s*8/d}')
+        fi
+        src_vbps=$(awk -v t="$total_bps" -v a="$a_bps" 'BEGIN{v=t-a; printf "%d", (v > 0 ? v : 0)}')
+    fi
+
+    fcmp "$src_vbps" ">" 0 && info "битрейт видео в источнике: $(fmt_bitrate "$src_vbps")"
+
+    # ---- 5. сборка команды ----
+    local -a args
+    args=(-y -i "$src")
+
+    # видеофильтры
+    local -a vf
+    vf=()
+    [ -n "$SCALE" ] && vf+=("scale=-2:${SCALE}:flags=lanczos")
+    if [ "$has_alpha" = "1" ]; then
+        vf+=("color=black:s=${width}x${height}[bg];[bg][0:v]scale2ref[bg2][v];[bg2][v]overlay=shortest=1")
+    fi
+    [ "$is_10bit" = "1" ] && [ "$USE_HEVC" != "1" ] && vf+=("format=yuv420p")
+
+    # энкодер
+    local vcodec target_codec="h264"
+    [ "$USE_HEVC" = "1" ] && target_codec="hevc"
+
+    if [ "$QUALITY" = "1" ]; then
+        if [ "$USE_HEVC" = "1" ]; then
+            vcodec="libx265"; args+=(-c:v libx265 -crf "$CRF" -preset medium -tag:v hvc1)
+        else
+            vcodec="libx264"; args+=(-c:v libx264 -crf "$CRF" -preset medium -profile:v high)
+        fi
+    else
+        local br="$BITRATE"
+        if [ -z "$br" ]; then
+            # Потолок по разрешению — но не выше, чем нужно относительно источника.
+            # H.264 менее эффективен, чем VP9/AV1, поэтому при равном качестве ему нужно
+            # примерно в 1.4 раза больше битрейта. Берём меньшее из двух: нет смысла
+            # тратить 5 Mbps на источник, снятый в 900 kbps.
+            local eff_h="$height"
+            [ -n "$SCALE" ] && eff_h="$SCALE"
+            br=$(awk -v h="$eff_h" -v f="$fps" -v hevc="$USE_HEVC" \
+                     -v src="$src_vbps" -v codec="$v_codec" -v scaled="$SCALE" 'BEGIN{
+                if      (h <= 480)  cap = 1.5
+                else if (h <= 720)  cap = 3
+                else if (h <= 1080) cap = 5
+                else if (h <= 1440) cap = 9
+                else                cap = 16
+                if (f > 40)    cap *= 1.5
+                if (hevc == 1) cap *= 0.65
+
+                b = cap
+                if (src > 0) {
+                    # во сколько раз целевой кодек прожорливее источника
+                    mult = 1.15
+                    if (codec == "vp9" || codec == "av1" || codec == "hevc") mult = 1.4
+                    if (codec == "vp8")  mult = 1.0
+                    if (hevc == 1)       mult *= 0.7
+
+                    want = src / 1000000 * mult
+                    # если ужимаем разрешение, битрейт источника нерелевантен — доверяем потолку
+                    if (scaled == "") { if (want < b) b = want }
+                }
+                if (b < 0.2) b = 0.2
+                printf "%.1fM", b
+            }')
+        fi
+        vcodec="${target_codec}_videotoolbox"
+        args+=(-c:v "${target_codec}_videotoolbox" -b:v "$br" -allow_sw 1)
+        [ "$USE_HEVC" = "1" ] && args+=(-tag:v hvc1)
+        # даунконверт 10→8 бит делает фильтр format= (см. сборку vf) — здесь дублировать не нужно
+    fi
+
+    # Постоянный фреймрейт. Целевой берём по медианному мгновенному fps, а не по среднему:
+    # в записи экрана средний занижен паузами статики (тут 18 при пиках 40), и CFR по нему
+    # выбросил бы кадры из динамичных участков. Дубли кадров в H.264 почти ничего не стоят,
+    # так что округлить вверх безопаснее, чем срезать движение.
+    if [ "$need_cfr" = "1" ]; then
+        local target_fps
+        if fcmp "$inst_median" ">" 0 && fcmp "$inst_median" "<" 121; then
+            target_fps=$(snap_fps "$inst_median")
+        else
+            target_fps=$(snap_fps "$fps")
+        fi
+        args+=(-fps_mode cfr -r "$target_fps")
+        CFR_TARGET="$target_fps"
+    else
+        args+=(-fps_mode cfr)
+        CFR_TARGET=""
+    fi
+
+    [ ${#vf[@]} -gt 0 ] && args+=(-vf "$(IFS=,; printf '%s' "${vf[*]}")")
+
+    # аудио
+    if [ -n "$a_codec" ]; then
+        local ab="$ABITRATE"
+        if [ -z "$ab" ]; then
+            if [ "$a_channels" -le 1 ]; then ab="128k"; else ab="192k"; fi
+        fi
+        args+=(-c:a aac -b:a "$ab")
+        [ "$a_channels" -gt 2 ] && args+=(-ac 2)
+    else
+        args+=(-an)
+    fi
+
+    args+=(-movflags +faststart -map_metadata 0 "$out")
+
+    # ---- 6. dry-run ----
+    if [ "$DRYRUN" = "1" ]; then
+        say ""
+        fix "план: ${vcodec}$([ "$QUALITY" = "1" ] && printf ' CRF %s' "$CRF") → $(basename "$out")"
+        [ "$need_remux" = "1" ] && info "сначала перепаковка (восстановление длительности)"
+        [ "$need_cfr" = "1" ]   && info "приведение к постоянному фреймрейту: ${CFR_TARGET} fps"
+        say ""
+        say "  ${C_DIM}ffmpeg ${args[*]}${C_RESET}"
+        return 0
+    fi
+
+    # ---- 7. конвертация ----
+    local enc_label="$vcodec"
+    [ "$QUALITY" = "1" ] && enc_label="$vcodec CRF $CRF (медленно)"
+    fix "кодирую: $enc_label"
+
+    local t_start t_end
+    t_start=$(date +%s)
+    if ! run_ffmpeg "$duration" "${args[@]}"; then
+        [ -f "$out" ] && rm -f "$out"
+        return 1
+    fi
+    t_end=$(date +%s)
+
+    # ---- 8. верификация ----
+    [ -f "$out" ] || { err "Выходной файл не создан"; return 1; }
+
+    local out_probe out_dur out_size
+    out_probe=$(ffprobe -v error -show_entries format=duration,size -of json "$out" 2>/dev/null)
+    out_dur=$(num "$(printf '%s' "$out_probe" | jq -r '.format.duration // "0"')")
+    out_size=$(num "$(printf '%s' "$out_probe" | jq -r '.format.size // "0"')")
+
+    if ! fcmp "$out_dur" ">" 0; then
+        err "Результат нечитаемый — что-то пошло не так"
+        return 1
+    fi
+
+    if fcmp "$duration" ">" 0; then
+        local drift
+        drift=$(awk -v a="$duration" -v b="$out_dur" 'BEGIN{d=a-b; if(d<0)d=-d; printf "%.2f", d}')
+        if fcmp "$drift" ">" 1.0; then
+            warn "длительность разошлась на ${drift} с (было $(fmt_time "$duration"), стало $(fmt_time "$out_dur"))"
+        fi
+    fi
+
+    local ratio elapsed
+    ratio=$(awk -v i="$in_size" -v o="$out_size" 'BEGIN{ if (i > 0) printf "%.0f", o/i*100; else printf "?" }')
+    elapsed=$((t_end - t_start))
+
+    ok "${C_BOLD}$(basename "$out")${C_RESET} · $(fmt_size "$out_size") (${ratio}% от исходного) · $(fmt_time "$out_dur") · за $(fmt_time "$elapsed")"
+    return 0
+}
+
+# ---------- запуск ----------
+FAILED=0
+DONE=0
+i=0
+for f in "${INPUTS[@]}"; do
+    i=$((i + 1))
+    if convert_one "$f" "$i" "${#INPUTS[@]}"; then
+        DONE=$((DONE + 1))
+    else
+        FAILED=$((FAILED + 1))
+    fi
+done
+
+if [ "${#INPUTS[@]}" -gt 1 ]; then
+    say ""
+    if [ "$FAILED" -gt 0 ]; then
+        say "${C_BOLD}Готово:${C_RESET} ${C_GRN}$DONE успешно${C_RESET}, ${C_RED}$FAILED с ошибкой${C_RESET}"
+    else
+        say "${C_BOLD}Готово:${C_RESET} ${C_GRN}$DONE из ${#INPUTS[@]}${C_RESET}"
+    fi
+fi
+
+[ "$FAILED" -gt 0 ] && exit 1
+exit 0
